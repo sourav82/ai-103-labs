@@ -1,0 +1,100 @@
+name: AI-103 lab infrastructure
+
+on:
+  workflow_dispatch:
+    inputs:
+      action:
+        description: Deploy or destroy the dedicated Lesson 01 resource group
+        required: true
+        type: choice
+        options:
+          - deploy
+          - destroy
+      region:
+        description: Azure region for a new lab (for example eastus)
+        required: true
+        default: eastus
+        type: string
+      confirmation:
+        description: For destroy, type destroy (deletes every resource in the lab group)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: ai103-lab-01
+  cancel-in-progress: false
+
+jobs:
+  infrastructure:
+    runs-on: ubuntu-latest
+    environment: ai103-lab
+    env:
+      ACTION: ${{ inputs.action }}
+      REGION: ${{ inputs.region }}
+      CONFIRMATION: ${{ inputs.confirmation }}
+      REPOSITORY_ID: ${{ github.repository_id }}
+      RESOURCE_GROUP: rg-ai103-${{ github.repository_id }}-01
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: azure/login@a457da9ea143d694b1b9c7c869ebb04ebe844ef5 # v2.3.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+      - name: Deploy or delete the isolated lab
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ "$ACTION" != "deploy" && "$ACTION" != "destroy" ]]; then
+            echo "::error::Unsupported action."
+            exit 1
+          fi
+          if [[ "$ACTION" == "destroy" && "$CONFIRMATION" != "destroy" ]]; then
+            echo "::error::Type destroy in the confirmation field."
+            exit 1
+          fi
+
+          exists="$(az group exists --name "$RESOURCE_GROUP")"
+          if [[ "$exists" == "true" ]]; then
+            owner="$(az group show --name "$RESOURCE_GROUP" --query 'tags.ai103Owner' -o tsv)"
+            repo="$(az group show --name "$RESOURCE_GROUP" --query 'tags.ai103RepositoryId' -o tsv)"
+            lab="$(az group show --name "$RESOURCE_GROUP" --query 'tags.ai103Lab' -o tsv)"
+            if [[ "$owner" != "github-actions" || "$repo" != "$REPOSITORY_ID" || "$lab" != "01" ]]; then
+              echo "::error::Existing resource group is not marked as this repository's lab; refusing to modify it."
+              exit 1
+            fi
+          elif [[ "$exists" != "false" ]]; then
+            echo "::error::Could not determine whether the resource group exists."
+            exit 1
+          fi
+
+          if [[ "$ACTION" == "destroy" ]]; then
+            if [[ "$exists" == "false" ]]; then
+              echo "The lab resource group does not exist."
+              exit 0
+            fi
+            echo "Deleting all resources in $RESOURCE_GROUP."
+            az group delete --name "$RESOURCE_GROUP" --yes
+            echo "Resource group deletion completed. Check for soft-deleted resources and other charges."
+            exit 0
+          fi
+
+          if [[ "$exists" == "false" ]]; then
+            az group create --name "$RESOURCE_GROUP" --location "$REGION" \
+              --tags ai103Owner=github-actions "ai103RepositoryId=$REPOSITORY_ID" ai103Lab=01 --output none
+          else
+            existing_region="$(az group show --name "$RESOURCE_GROUP" --query location -o tsv)"
+            if [[ "$existing_region" != "$REGION" ]]; then
+              echo "::error::The existing lab is in $existing_region; use that region or destroy it first."
+              exit 1
+            fi
+          fi
+          az deployment group create --resource-group "$RESOURCE_GROUP" \
+            --template-file infrastructure/main.bicep \
+            --parameters "location=$REGION" \
+            --query 'properties.outputs' --output json
